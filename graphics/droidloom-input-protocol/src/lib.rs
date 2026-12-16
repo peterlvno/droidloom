@@ -15,7 +15,7 @@ use core::fmt;
 /// Marker at the start of every input record.
 pub const MAGIC: [u8; 4] = *b"DLIN";
 /// Wire protocol major version.
-pub const PROTOCOL_MAJOR: u16 = 9;
+pub const PROTOCOL_MAJOR: u16 = 10;
 
 /// Build metadata retained by the native sender for offline package verification.
 pub const BUILD_COMPATIBILITY: [u8; 26] = compatibility_marker(PROTOCOL_MAJOR);
@@ -55,6 +55,14 @@ pub const KIND_SCROLL: u8 = 7;
 pub const KIND_CONTROLLER: u8 = 8;
 /// Record kind for the task that receives game-controller input, or none.
 pub const KIND_CONTROLLER_FOCUS: u8 = 9;
+/// Record kind for a mouse pointer move, button change or leave at a
+/// task-local position.
+pub const KIND_MOUSE: u8 = 10;
+/// Mouse actions: move, press, release, leave.
+pub const MAX_MOUSE_ACTION: u8 = 3;
+/// Android `MotionEvent` button bits a mouse record may carry: primary,
+/// secondary, tertiary, back and forward.
+pub const MOUSE_BUTTONS: u32 = 0x1f;
 /// Highest pointer identity accepted by Android `MotionEvent`.
 pub const MAX_POINTER_ID: u32 = 31;
 /// Highest key identity defined by Linux's evdev input ABI.
@@ -219,6 +227,62 @@ pub fn encode_scroll(
     record[36..40].copy_from_slice(&task_id.to_le_bytes());
     record[40..48].copy_from_slice(&incarnation.to_le_bytes());
     Ok(record)
+}
+
+/// Encode one routed mouse sample. A press or release names exactly one
+/// Android button bit; a move or leave names none.
+///
+/// # Errors
+///
+/// Rejects display and task identities Android cannot represent, unknown
+/// actions and button sets that are not one known button.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mouse(
+    android_display: u32,
+    task_id: u64,
+    timestamp_nanos: u64,
+    action: u8,
+    button: u32,
+    x_fixed: i32,
+    y_fixed: i32,
+    incarnation: u64,
+) -> Result<[u8; RECORD_BYTES], InputProtocolError> {
+    if incarnation == 0 || incarnation > i64::MAX as u64 {
+        return Err(InputProtocolError::Incarnation);
+    }
+    if android_display > i32::MAX as u32 {
+        return Err(InputProtocolError::AndroidDisplay);
+    }
+    let task_id = u32::try_from(task_id).map_err(|_| InputProtocolError::TaskId)?;
+    if task_id == 0 || task_id > i32::MAX as u32 {
+        return Err(InputProtocolError::TaskId);
+    }
+    if !mouse_button_valid(action, button) {
+        return Err(InputProtocolError::Action);
+    }
+
+    let mut record = [0_u8; RECORD_BYTES];
+    record[0..4].copy_from_slice(&MAGIC);
+    record[4..6].copy_from_slice(&PROTOCOL_MAJOR.to_le_bytes());
+    record[6] = KIND_MOUSE;
+    record[7] = action;
+    record[8..12].copy_from_slice(&android_display.to_le_bytes());
+    record[12..16].copy_from_slice(&button.to_le_bytes());
+    record[16..24].copy_from_slice(&timestamp_nanos.to_le_bytes());
+    record[24..28].copy_from_slice(&x_fixed.to_le_bytes());
+    record[28..32].copy_from_slice(&y_fixed.to_le_bytes());
+    // Bytes 32..36 are reserved and remain zero.
+    record[36..40].copy_from_slice(&task_id.to_le_bytes());
+    record[40..48].copy_from_slice(&incarnation.to_le_bytes());
+    Ok(record)
+}
+
+const fn mouse_button_valid(action: u8, button: u32) -> bool {
+    match action {
+        0 | 3 => button == 0,
+        1 | 2 => button.is_power_of_two() && button & MOUSE_BUTTONS == button,
+        _ => false,
+    }
 }
 
 /// Encode one routed Linux input key transition.
@@ -468,6 +532,15 @@ pub enum Payload {
         /// Horizontal notches, positive right.
         horizontal: f32,
     },
+    /// Task-local physical pixel position of a mouse pointer. The sample's
+    /// action is move, press, release or leave, and its code the one Android
+    /// button bit pressed or released.
+    Mouse {
+        /// Horizontal task-local coordinate.
+        x: f32,
+        /// Vertical task-local coordinate.
+        y: f32,
+    },
     /// Keyboard state and end-to-end trace identity.
     Key {
         /// Host-generated repeat count.
@@ -505,7 +578,11 @@ pub enum Record {
 /// Rejects malformed, incompatible or out-of-range records.
 // Exact length is checked before the fixed offsets; Android represents native
 // MotionEvent coordinates as f32, including the 16.16 conversion's rounding.
-#[allow(clippy::missing_panics_doc, clippy::cast_precision_loss)]
+#[allow(
+    clippy::missing_panics_doc,
+    clippy::cast_precision_loss,
+    clippy::too_many_lines
+)]
 pub fn decode(bytes: &[u8]) -> Result<Record, InputProtocolError> {
     if bytes.len() != RECORD_BYTES
         || bytes[..4] != MAGIC
@@ -597,6 +674,12 @@ pub fn decode(bytes: &[u8]) -> Result<Record, InputProtocolError> {
                     / 65535.0,
             }
         }
+        KIND_MOUSE if mouse_button_valid(action, code) && bytes[32..36] == [0; 4] => {
+            Payload::Mouse {
+                x: fixed(24),
+                y: fixed(28),
+            }
+        }
         KIND_KEY if action <= 1 && code <= MAX_EVDEV_KEYCODE && bytes[26..28] == [0, 0] => {
             Payload::Key {
                 repeat: u16::from_le_bytes(bytes[24..26].try_into().unwrap()),
@@ -673,6 +756,33 @@ mod tests {
         let mut malformed = scroll;
         malformed[7] = 1;
         assert!(decode(&malformed).is_err());
+    }
+
+    #[test]
+    fn mouse_records_carry_one_button_and_fail_closed() {
+        let press = encode_mouse(0, 42, 100, 1, 2, 5 << 16, -(6 << 16), 7).unwrap();
+        assert_eq!(press[6], KIND_MOUSE);
+        let Record::Input(sample) = decode(&press).unwrap() else {
+            panic!("mouse expected")
+        };
+        assert_eq!(
+            (sample.action, sample.code, sample.task, sample.incarnation),
+            (1, 2, 42, 7)
+        );
+        assert_eq!(sample.payload, Payload::Mouse { x: 5.0, y: -6.0 });
+        let moved = encode_mouse(0, 42, 100, 0, 0, 0, 0, 7).unwrap();
+        assert!(decode(&moved).is_ok());
+        for (action, button) in [(0, 1), (3, 2), (1, 0), (1, 3), (2, 0x20), (4, 0)] {
+            assert_eq!(
+                encode_mouse(0, 42, 100, action, button, 0, 0, 7),
+                Err(InputProtocolError::Action)
+            );
+        }
+        for (offset, value) in [(7, 4), (12, 3), (32, 1)] {
+            let mut malformed = press;
+            malformed[offset] = value;
+            assert!(decode(&malformed).is_err(), "offset {offset}");
+        }
     }
 
     #[test]

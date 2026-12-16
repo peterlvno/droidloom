@@ -54,7 +54,8 @@ use droidloom_denial_endpoint::{
 use droidloom_denial_ipc::IpcError;
 use droidloom_denial_protocol::{
     AcceptedWireFrame, BufferId, BufferMetadata, FormatModifier, FrameId, InputEvent, KeyAction,
-    PlaneMetadata, TaskObjectId, TouchAction, Transform, Visibility, presentation_flag,
+    MouseAction, PlaneMetadata, TaskObjectId, TouchAction, Transform, Visibility,
+    presentation_flag,
 };
 use droidloom_syncobj::{SyncobjDevice, WaylandTimeline};
 use droidloom_window_policy::{LogicalSize, SessionMode, WindowPolicyPaths, WindowPolicyStore};
@@ -70,7 +71,9 @@ use smithay_client_toolkit::registry_handlers;
 use smithay_client_toolkit::seat::keyboard::{
     KeyEvent, KeyboardHandler, Modifiers, RawModifiers, RepeatInfo,
 };
-use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::pointer::{
+    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, PointerEvent, PointerEventKind, PointerHandler,
+};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -132,7 +135,6 @@ const OLDER_DENIAL_PHONE_INSETS: (u32, u32) = (48, 24);
 /// How long a task keeps its composition targets after `SurfaceFlinger` last
 /// composed it: the time `SurfaceFlinger` keeps its `RenderEngine` after a draw.
 const IDLE_TARGETS: Duration = Duration::from_secs(10);
-const LEFT_BUTTON: u32 = 0x110;
 const FRACTIONAL_SCALE_DENOMINATOR: u32 = 120;
 const MAX_BUFFER_DIMENSION: u32 = 16_384;
 
@@ -432,16 +434,29 @@ impl Contact {
     }
 }
 
-// A cancelled/replaced shared stream also invalidates contacts waiting behind
-// clipboard synchronization. Preserve keyboard events, which are independent.
+// A cancelled/replaced shared stream also invalidates contacts and mouse
+// input waiting behind clipboard synchronization. Preserve keyboard events,
+// which are independent.
 fn clear_contact_state(
-    pointer: &mut Option<Contact>,
+    mouse_held: &mut u32,
     touches: &mut BTreeMap<i32, Contact>,
     deferred: &mut VecDeque<(TaskObjectId, InputEvent, u64)>,
 ) {
-    *pointer = None;
+    *mouse_held = 0;
     touches.clear();
-    deferred.retain(|(_, event, _)| !matches!(event, InputEvent::Touch { .. }));
+    deferred.retain(|(_, event, _)| {
+        !matches!(event, InputEvent::Touch { .. } | InputEvent::Mouse { .. })
+    });
+}
+
+/// The Android `MotionEvent` button bit of a host mouse button.
+fn android_button(button: u32) -> Option<u32> {
+    match button {
+        BTN_LEFT => Some(1),
+        BTN_RIGHT => Some(2),
+        BTN_MIDDLE => Some(4),
+        _ => None,
+    }
 }
 
 struct App {
@@ -506,7 +521,9 @@ struct App {
     pointer: Option<wl_pointer::WlPointer>,
     touch: Option<wl_touch::WlTouch>,
     focused: Option<TaskObjectId>,
-    pointer_contact: Option<Contact>,
+    /// Android button bits a task holds from the host mouse; while any is
+    /// held, its release goes to the task even over a title bar.
+    mouse_held: u32,
     touch_contacts: BTreeMap<i32, Contact>,
     // Touch and mouse share Android's injected pointer device; keys are separate.
     motion_times: input_time::Stream,
@@ -2536,13 +2553,13 @@ impl App {
             self.remove_task(object);
         }
         self.focused = None;
-        self.pointer_contact = None;
+        self.mouse_held = 0;
         self.touch_contacts.clear();
     }
 
     fn clear_contacts(&mut self) {
         clear_contact_state(
-            &mut self.pointer_contact,
+            &mut self.mouse_held,
             &mut self.touch_contacts,
             &mut self.clipboard_inputs,
         );
@@ -2565,12 +2582,9 @@ impl App {
                 }
             }
             if !self
-                .pointer_contact
-                .is_some_and(|contact| contact.object == object)
-                && !self
-                    .touch_contacts
-                    .values()
-                    .any(|contact| contact.object == object)
+                .touch_contacts
+                .values()
+                .any(|contact| contact.object == object)
                 && !self.clipboard_inputs.iter().any(|(owner, event, _)| {
                     *owner == object && matches!(event, InputEvent::Touch { .. })
                 })
@@ -2596,7 +2610,6 @@ impl App {
             }
         } else if self.endpoint.is_some() {
             let mut contacts: Vec<_> = self.touch_contacts.values().copied().collect();
-            contacts.extend(self.pointer_contact);
             // Legacy policy groups by task. Every route needs retirement.
             contacts.sort_by_key(|contact| contact.object);
             contacts.dedup_by_key(|contact| contact.object);
@@ -2631,6 +2644,40 @@ impl App {
     /// Nanoseconds for a touch or mouse event the presenter makes itself.
     fn synthesized_time(&mut self) -> Result<u64, PresenterError> {
         Ok(self.motion_times.received(monotonic_timestamp_nanos()?))
+    }
+
+    /// Send one host mouse move, button change or leave as Android's cursor
+    /// input. The compositor keeps a pressed pointer on its surface, so a
+    /// press's moves and release reach the same task.
+    fn mouse(
+        &mut self,
+        object: TaskObjectId,
+        action: MouseAction,
+        button: u32,
+        position: (f64, f64),
+        millis: Option<u32>,
+    ) {
+        let (x_fixed, y_fixed) = self.fixed_position(object, position);
+        let event = InputEvent::Mouse {
+            action,
+            button,
+            x_fixed,
+            y_fixed,
+        };
+        let time = match millis {
+            Some(millis) => self.input_time(input_time::Device::Pointer, millis),
+            None => self.synthesized_time(),
+        };
+        let sent = time.and_then(|time| self.send_input(object, event, time));
+        match action {
+            MouseAction::Press if matches!(sent, Ok(true)) => self.mouse_held |= button,
+            MouseAction::Release => self.mouse_held &= !button,
+            MouseAction::Leave => self.mouse_held = 0,
+            _ => {}
+        }
+        if let Err(error) = sent {
+            self.fail(&error);
+        }
     }
 
     /// Send one frame's wheel or touchpad scroll as Android's mouse scroll.
@@ -2744,6 +2791,10 @@ impl App {
                 return Ok(false);
             }
             return Ok(true);
+        }
+        if matches!(event, InputEvent::Mouse { .. }) {
+            // Only the direct native channel carries a mouse.
+            return Ok(false);
         }
         self.endpoint
             .as_ref()
@@ -3933,78 +3984,26 @@ impl PointerHandler for App {
             {
                 self.clipboard.serial(serial);
             }
-            if self.title_bar_event(conn, qh, _pointer, event) {
+            if self.mouse_held == 0 && self.title_bar_event(conn, qh, _pointer, event) {
                 continue;
             }
             let object = self.task_for_surface(&event.surface);
-            match event.kind {
-                PointerEventKind::Press { button, time, .. } if button == LEFT_BUTTON => {
-                    if self.pointer_contact.is_some() {
-                        self.retire_contacts(None);
-                    }
-                    let Some(object) = object else { continue };
-                    let (x_fixed, y_fixed) = self.fixed_position(object, event.position);
-                    let contact = Contact {
-                        object,
-                        pointer_id: u32::MAX,
-                        position_fixed: (x_fixed, y_fixed),
-                    };
-                    let sent =
-                        self.input_time(input_time::Device::Pointer, time)
-                            .and_then(|time| {
-                                self.send_input(object, contact.event(TouchAction::Down), time)
-                            });
-                    match sent {
-                        Err(error) => self.fail(&error),
-                        Ok(true) => self.pointer_contact = Some(contact),
-                        Ok(false) => {}
-                    }
-                }
-                PointerEventKind::Motion { time } => {
-                    let Some(mut contact) = self.pointer_contact else {
+            let (action, button, time) = match event.kind {
+                PointerEventKind::Enter { .. } => (MouseAction::Move, 0, None),
+                PointerEventKind::Motion { time } => (MouseAction::Move, 0, Some(time)),
+                PointerEventKind::Press { button, time, .. } => {
+                    let Some(button) = android_button(button) else {
                         continue;
                     };
-                    // Coordinates belong to event.surface, not a newly focused task.
-                    if object == Some(contact.object) {
-                        contact.position_fixed =
-                            self.fixed_position(contact.object, event.position);
-                    }
-                    let sent =
-                        self.input_time(input_time::Device::Pointer, time)
-                            .and_then(|time| {
-                                self.send_input(
-                                    contact.object,
-                                    contact.event(TouchAction::Motion),
-                                    time,
-                                )
-                            });
-                    match sent {
-                        Err(error) => self.fail(&error),
-                        Ok(true) => self.pointer_contact = Some(contact),
-                        Ok(false) => {}
-                    }
+                    (MouseAction::Press, button, Some(time))
                 }
-                PointerEventKind::Release { button, time, .. } if button == LEFT_BUTTON => {
-                    let Some(mut contact) = self.pointer_contact.take() else {
+                PointerEventKind::Release { button, time, .. } => {
+                    let Some(button) = android_button(button) else {
                         continue;
                     };
-                    if object == Some(contact.object) {
-                        contact.position_fixed =
-                            self.fixed_position(contact.object, event.position);
-                    }
-                    if let Err(error) =
-                        self.input_time(input_time::Device::Pointer, time)
-                            .and_then(|time| {
-                                self.send_input(
-                                    contact.object,
-                                    contact.event(TouchAction::Up),
-                                    time,
-                                )
-                            })
-                    {
-                        self.fail(&error);
-                    }
+                    (MouseAction::Release, button, Some(time))
                 }
+                PointerEventKind::Leave { .. } => (MouseAction::Leave, 0, None),
                 PointerEventKind::Axis {
                     time,
                     horizontal: across,
@@ -4017,9 +4016,11 @@ impl PointerHandler for App {
                     // Value120 and discrete steps arrive with time 0.
                     scroll_time = scroll_time.max(time);
                     scrolled = Some((object, event.position));
+                    continue;
                 }
-                _ => {}
-            }
+            };
+            let Some(object) = object else { continue };
+            self.mouse(object, action, button, event.position, time);
         }
         if let Some((object, position)) = scrolled {
             self.scroll(object, position, vertical, horizontal, scroll_time);
@@ -4364,7 +4365,7 @@ fn run() -> Result<(), PresenterError> {
         pointer: None,
         touch: None,
         focused: None,
-        pointer_contact: None,
+        mouse_held: 0,
         touch_contacts: BTreeMap::new(),
         motion_times: input_time::Stream::default(),
         key_times: input_time::Stream::default(),
@@ -4988,11 +4989,13 @@ mod tests {
             pointer_id: 1,
             ..first
         };
-        let mouse = Contact {
-            pointer_id: u32::MAX,
-            ..first
+        let mouse = InputEvent::Mouse {
+            action: MouseAction::Release,
+            button: 2,
+            x_fixed: 10,
+            y_fixed: 20,
         };
-        let mut pointer = Some(mouse);
+        let mut held = 2;
         let mut touches = BTreeMap::from([(0, first), (1, second)]);
         let key = InputEvent::Key {
             action: KeyAction::Down,
@@ -5002,20 +5005,26 @@ mod tests {
         let mut deferred = VecDeque::from([
             (first.object, first.event(TouchAction::Down), 1),
             (second.object, second.event(TouchAction::Motion), 2),
-            (mouse.object, mouse.event(TouchAction::Up), 3),
+            (first.object, mouse, 3),
             (first.object, key.clone(), 4),
         ]);
-        clear_contact_state(&mut pointer, &mut touches, &mut deferred);
-        assert!(pointer.is_none() && touches.is_empty());
+        clear_contact_state(&mut held, &mut touches, &mut deferred);
+        assert!(held == 0 && touches.is_empty());
         assert_eq!(deferred, VecDeque::from([(first.object, key, 4)]));
         // Late UP/MOTION callbacks cannot find an old owner after reconnect,
         // surface removal or seat/capability retirement.
         assert!(touches.remove(&0).is_none());
         assert!(touches.get(&1).is_none());
         touches.insert(0, first);
-        pointer = Some(mouse);
         assert_eq!(touches[&0].object, first.object);
-        assert_eq!(pointer.unwrap().pointer_id, u32::MAX);
+    }
+
+    #[test]
+    fn mouse_buttons_map_to_android_button_bits() {
+        assert_eq!(android_button(BTN_LEFT), Some(1));
+        assert_eq!(android_button(BTN_RIGHT), Some(2));
+        assert_eq!(android_button(BTN_MIDDLE), Some(4));
+        assert_eq!(android_button(0x113), None);
     }
 
     #[test]

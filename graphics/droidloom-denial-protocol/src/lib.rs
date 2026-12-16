@@ -595,6 +595,31 @@ pub enum InputEvent {
         /// Host shell action.
         action: NavigationAction,
     },
+    /// A mouse or touchpad pointer over a task, with its buttons.
+    Mouse {
+        /// Pointer operation.
+        action: MouseAction,
+        /// Android `MotionEvent` button bit pressed or released; zero otherwise.
+        button: u32,
+        /// Logical x coordinate in signed 16.16 fixed point.
+        x_fixed: i32,
+        /// Logical y coordinate in signed 16.16 fixed point.
+        y_fixed: i32,
+    },
+}
+
+/// Mouse pointer operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum MouseAction {
+    /// Pointer moved, hovering or dragging.
+    Move = 0,
+    /// One button pressed.
+    Press = 1,
+    /// One button released.
+    Release = 2,
+    /// Pointer left the task's surface.
+    Leave = 3,
 }
 
 /// Touch contact operation.
@@ -2674,6 +2699,18 @@ fn encode_input(payload: &mut Writer, event: InputEvent) {
             payload.i32(vertical_fixed);
             payload.i32(horizontal_fixed);
         }
+        InputEvent::Mouse {
+            action,
+            button,
+            x_fixed,
+            y_fixed,
+        } => {
+            payload.u8(4);
+            payload.u8(action as u8);
+            payload.u32(button);
+            payload.i32(x_fixed);
+            payload.i32(y_fixed);
+        }
     }
 }
 
@@ -2699,6 +2736,12 @@ fn decode_input(payload: &mut Reader<'_>) -> Result<InputEvent, WireError> {
             y_fixed: payload.i32()?,
             vertical_fixed: payload.i32()?,
             horizontal_fixed: payload.i32()?,
+        }),
+        4 => Ok(InputEvent::Mouse {
+            action: decode_mouse_action(payload.u8()?)?,
+            button: payload.u32()?,
+            x_fixed: payload.i32()?,
+            y_fixed: payload.i32()?,
         }),
         value => Err(WireError::InvalidEnum {
             field: "input event",
@@ -2897,6 +2940,12 @@ decode_enum!(decode_touch_action, u8 => TouchAction, "touch action", {
 decode_enum!(decode_key_action, u8 => KeyAction, "key action", {
     0 => KeyAction::Down,
     1 => KeyAction::Up,
+});
+decode_enum!(decode_mouse_action, u8 => MouseAction, "mouse action", {
+    0 => MouseAction::Move,
+    1 => MouseAction::Press,
+    2 => MouseAction::Release,
+    3 => MouseAction::Leave,
 });
 decode_enum!(decode_navigation_action, u8 => NavigationAction, "navigation action", {
     0 => NavigationAction::Back,
@@ -3278,6 +3327,12 @@ mod tests {
                 y_fixed: 20 << 16,
                 vertical_fixed: -(1 << 15),
                 horizontal_fixed: 0,
+            },
+            InputEvent::Mouse {
+                action: MouseAction::Press,
+                button: 2,
+                x_fixed: 10 << 16,
+                y_fixed: -(20 << 16),
             },
         ] {
             round_trip_denial(&DenialMessage::Input {

@@ -137,7 +137,7 @@ impl State {
             return Err("Android cancellation still rejected");
         }
         let mut next = self.engine.clone();
-        if let Some(event) = next.process(sample)? {
+        for event in next.process(sample)? {
             if !self.dispatch_routed(&event) {
                 self.recovering = true;
                 return Err("Android input dispatch rejected");
@@ -850,7 +850,7 @@ mod tests {
         let _global = GLOBAL_RECEIVER
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(std::mem::size_of::<Event>(), 584);
+        assert_eq!(std::mem::size_of::<Event>(), 592);
         let dir = tempfile::tempdir().unwrap();
         let listener = SeqPacketListener::bind(dir.path().join("input")).unwrap();
         let (sender, received) = mpsc::channel::<Event>();

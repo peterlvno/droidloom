@@ -3,7 +3,7 @@ use droidloom_denial_ipc::{IpcError, SeqPacket};
 use droidloom_denial_protocol::{InputEvent, TouchAction};
 use droidloom_input_protocol::{
     MAX_POINTER_ID, PROTOCOL_MAJOR, RECORD_BYTES, encode_controller, encode_controller_focus,
-    encode_display_power, encode_key, encode_scroll, encode_touch, scale_fixed,
+    encode_display_power, encode_key, encode_mouse, encode_scroll, encode_touch, scale_fixed,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -286,6 +286,30 @@ impl DirectInput {
                     y,
                     vertical_fixed,
                     horizontal_fixed,
+                    route.incarnation,
+                )
+            }
+            InputEvent::Mouse {
+                action,
+                button,
+                x_fixed,
+                y_fixed,
+            } => {
+                let (x, y) = match (
+                    scale_fixed(x_fixed, scale.0, scale.1),
+                    scale_fixed(y_fixed, scale.0, scale.1),
+                ) {
+                    (Ok(x), Ok(y)) => (x, y),
+                    _ => return self.fail("invalid mouse scale or coordinates"),
+                };
+                encode_mouse(
+                    route.display,
+                    route.task,
+                    timestamp,
+                    action as u8,
+                    button,
+                    x,
+                    y,
                     route.incarnation,
                 )
             }
@@ -572,6 +596,28 @@ mod tests {
                 horizontal: 1.0
             }
         );
+    }
+
+    #[test]
+    fn mouse_buttons_reach_android_scaled_with_their_button_bit() {
+        let (mut input, receiver) = connected();
+        let press = InputEvent::Mouse {
+            action: droidloom_denial_protocol::MouseAction::Press,
+            button: 2,
+            x_fixed: 10 << 16,
+            y_fixed: 4 << 16,
+        };
+        input.send(route(), (3, 2), 1, 100, press).unwrap();
+        let sample = sample(&receiver);
+        assert_eq!((sample.task, sample.action, sample.code), (42, 1, 2));
+        assert_eq!(sample.payload, Payload::Mouse { x: 15.0, y: 6.0 });
+        let invalid = InputEvent::Mouse {
+            action: droidloom_denial_protocol::MouseAction::Move,
+            button: 2,
+            x_fixed: 0,
+            y_fixed: 0,
+        };
+        assert!(input.send(route(), (3, 2), 1, 100, invalid).is_err());
     }
 
     #[test]

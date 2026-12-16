@@ -5,13 +5,26 @@ use droidloom_input_protocol::{Payload, Sample};
 use std::collections::{BTreeMap, BTreeSet};
 
 const FLAG_CANCELED: i32 = 0x20;
-/// Event kinds the Android adapter builds: a touchscreen motion, a key and a
-/// mouse scroll.
+/// Event kinds the Android adapter builds: a touchscreen motion, a key, a
+/// mouse scroll and a mouse pointer motion.
 pub const KIND_TOUCH: i32 = 1;
 pub const KIND_KEY: i32 = 2;
 pub const KIND_SCROLL: i32 = 7;
-/// `AMOTION_EVENT_ACTION_SCROLL`.
+pub const KIND_MOUSE: i32 = 8;
+/// `AMOTION_EVENT_ACTION_*`.
+const ACTION_DOWN: i32 = 0;
+const ACTION_UP: i32 = 1;
+const ACTION_MOVE: i32 = 2;
+const ACTION_CANCEL: i32 = 3;
+const ACTION_HOVER_MOVE: i32 = 7;
 const ACTION_SCROLL: i32 = 8;
+const ACTION_HOVER_EXIT: i32 = 10;
+const ACTION_BUTTON_PRESS: i32 = 11;
+const ACTION_BUTTON_RELEASE: i32 = 12;
+/// Wire mouse actions.
+const MOUSE_MOVE: u8 = 0;
+const MOUSE_PRESS: u8 = 1;
+const MOUSE_RELEASE: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -59,6 +72,9 @@ pub struct Event {
     /// Scroll notches, positive up (`AXIS_VSCROLL`) and right (`AXIS_HSCROLL`).
     pub vertical_scroll: f32,
     pub horizontal_scroll: f32,
+    /// Mouse `MotionEvent` button state and the button a press or release changes.
+    pub action_button: i32,
+    pub button_state: i32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -81,12 +97,26 @@ struct Key {
     code: i32,
 }
 
+/// The host mouse over one task: pressed buttons, and whether Android saw it
+/// hover since its last press, so only then does leaving send a hover exit.
+/// Every event carries the last press as its down time, as Android's do.
+#[derive(Clone, Copy)]
+struct Mouse {
+    buttons: i32,
+    hovering: bool,
+    down_time: u64,
+    last_time: u64,
+    x: f32,
+    y: f32,
+}
+
 #[derive(Clone, Default)]
 pub struct Engine {
     targets: BTreeMap<i32, Target>,
     gestures: BTreeMap<i32, Gesture>,
     keys: BTreeMap<(i32, u32), Key>,
     locks: BTreeMap<i32, i32>,
+    mice: BTreeMap<i32, Mouse>,
     // Android resolves injected touchscreen input to one device per display,
     // not one device per task. Keep the first task's ownership until release;
     // contacts begun on another task must never become a new DOWN mid-contact.
@@ -132,28 +162,34 @@ impl Engine {
             .collect()
     }
 
-    pub fn process(&mut self, sample: Sample) -> Result<Option<RoutedEvent>, &'static str> {
+    /// The Android events for one sample, in dispatch order; none when the
+    /// sample is stale or suppressed.
+    pub fn process(&mut self, sample: Sample) -> Result<Vec<RoutedEvent>, &'static str> {
         let Some(target) = self.targets.get(&sample.task).copied().filter(|target| {
             target.display == sample.display && target.incarnation == sample.incarnation
         }) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        let event = match sample.payload {
+        let events = match sample.payload {
             Payload::Touch { x, y, pressure } => {
                 if self.suppress_touch(sample) {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
-                self.touch(sample, target, x, y, pressure)?
+                vec![self.touch(sample, target, x, y, pressure)?]
             }
             Payload::Scroll {
                 x,
                 y,
                 vertical,
                 horizontal,
-            } => Self::scroll(sample, target, x, y, vertical, horizontal),
-            Payload::Key { repeat, serial } => self.key(sample, repeat, serial)?,
+            } => vec![self.scroll(sample, target, x, y, vertical, horizontal)],
+            Payload::Mouse { x, y } => self.mouse(sample, target, x, y),
+            Payload::Key { repeat, serial } => vec![self.key(sample, repeat, serial)?],
         };
-        Ok(Some(RoutedEvent { target, event }))
+        Ok(events
+            .into_iter()
+            .map(|event| RoutedEvent { target, event })
+            .collect())
     }
 
     fn suppress_touch(&mut self, sample: Sample) -> bool {
@@ -186,6 +222,8 @@ impl Engine {
     pub fn acknowledge_cancel(&mut self, event: &RoutedEvent) {
         if event.event.kind == KIND_TOUCH {
             self.gestures.remove(&event.target.task);
+        } else if event.event.kind == KIND_MOUSE {
+            self.mice.remove(&event.target.task);
         } else if event.event.kind == KIND_KEY {
             if let Ok(scan_code) = u32::try_from(event.event.scan_code) {
                 self.keys.remove(&(event.target.task, scan_code));
@@ -260,8 +298,10 @@ impl Engine {
     }
 
     /// A mouse scroll is one event with no contact: nothing to hold or cancel.
+    /// It reports the buttons the same mouse holds.
     #[allow(clippy::cast_precision_loss)] // Native MotionEvent coordinates are f32.
     fn scroll(
+        &self,
         sample: Sample,
         target: Target,
         x: f32,
@@ -278,6 +318,7 @@ impl Engine {
             event_time: sample.timestamp,
             vertical_scroll: vertical,
             horizontal_scroll: horizontal,
+            button_state: self.mice.get(&sample.task).map_or(0, |mouse| mouse.buttons),
             ..Event::default()
         };
         event.pointers[0] = Pointer {
@@ -285,6 +326,132 @@ impl Engine {
             x: x + target.left as f32,
             y: y + target.top as f32,
             pressure: 0.0,
+        };
+        event
+    }
+
+    /// Android's own cursor stream for one mouse device: DOWN then
+    /// BUTTON_PRESS for the first button, BUTTON_RELEASE then UP and a hover
+    /// move for the last, MOVE around changes of the others. A press of a held
+    /// button or a release of an unheld one (its press went to host chrome)
+    /// changes nothing.
+    fn mouse(&mut self, sample: Sample, target: Target, x: f32, y: f32) -> Vec<Event> {
+        let button = i32::try_from(sample.code).unwrap_or(0);
+        let mut mouse = self.mice.get(&sample.task).copied().unwrap_or(Mouse {
+            buttons: 0,
+            hovering: false,
+            down_time: sample.timestamp,
+            last_time: sample.timestamp,
+            x,
+            y,
+        });
+        let held = mouse.buttons;
+        if (sample.action == MOUSE_PRESS && held & button != 0)
+            || (sample.action == MOUSE_RELEASE && held & button == 0)
+        {
+            return Vec::new();
+        }
+        mouse.last_time = sample.timestamp.max(mouse.last_time);
+        let mut steps = Vec::new();
+        match sample.action {
+            MOUSE_MOVE => {
+                (mouse.x, mouse.y) = (x, y);
+                if held == 0 {
+                    mouse.hovering = true;
+                    steps.push((ACTION_HOVER_MOVE, 0, 0));
+                } else {
+                    steps.push((ACTION_MOVE, 0, held));
+                }
+            }
+            MOUSE_PRESS => {
+                (mouse.x, mouse.y) = (x, y);
+                mouse.buttons |= button;
+                if held == 0 {
+                    mouse.down_time = sample.timestamp;
+                    mouse.hovering = false;
+                    steps.push((ACTION_DOWN, 0, mouse.buttons));
+                } else {
+                    steps.push((ACTION_MOVE, 0, mouse.buttons));
+                }
+                steps.push((ACTION_BUTTON_PRESS, button, mouse.buttons));
+            }
+            MOUSE_RELEASE => {
+                (mouse.x, mouse.y) = (x, y);
+                mouse.buttons &= !button;
+                steps.push((ACTION_BUTTON_RELEASE, button, mouse.buttons));
+                if mouse.buttons == 0 {
+                    mouse.hovering = true;
+                    steps.extend([(ACTION_UP, 0, 0), (ACTION_HOVER_MOVE, 0, 0)]);
+                } else {
+                    steps.push((ACTION_MOVE, 0, mouse.buttons));
+                }
+            }
+            _ => {
+                self.mice.remove(&sample.task);
+                return self.mouse_retirement(target, mouse, sample.timestamp);
+            }
+        }
+        self.mice.insert(sample.task, mouse);
+        let meta = self.meta(sample.task);
+        steps
+            .into_iter()
+            .map(|(action, action_button, button_state)| {
+                Self::mouse_event(target, &mouse, action, action_button, button_state, meta)
+            })
+            .collect()
+    }
+
+    /// Cancel a held mouse, then end its hover.
+    fn mouse_retirement(&self, target: Target, mouse: Mouse, now: u64) -> Vec<Event> {
+        let mouse = Mouse {
+            last_time: now.max(mouse.last_time),
+            ..mouse
+        };
+        let mut events = Vec::new();
+        if mouse.buttons != 0 {
+            let mut cancel = Self::mouse_event(target, &mouse, ACTION_CANCEL, 0, 0, 0);
+            cancel.flags = FLAG_CANCELED;
+            events.push(cancel);
+        }
+        if mouse.hovering {
+            events.push(Self::mouse_event(
+                target,
+                &mouse,
+                ACTION_HOVER_EXIT,
+                0,
+                0,
+                0,
+            ));
+        }
+        events
+    }
+
+    #[allow(clippy::cast_precision_loss)] // Native MotionEvent coordinates are f32.
+    fn mouse_event(
+        target: Target,
+        mouse: &Mouse,
+        action: i32,
+        action_button: i32,
+        button_state: i32,
+        meta: i32,
+    ) -> Event {
+        let mut event = Event {
+            kind: KIND_MOUSE,
+            display: target.display,
+            action,
+            meta,
+            count: 1,
+            down_time: mouse.down_time,
+            event_time: mouse.last_time,
+            action_button,
+            button_state,
+            ..Event::default()
+        };
+        event.pointers[0] = Pointer {
+            id: 0,
+            x: mouse.x + target.left as f32,
+            y: mouse.y + target.top as f32,
+            pressure: if button_state == 0 { 0.0 } else { 1.0 },
         };
         event
     }
@@ -396,6 +563,13 @@ impl Engine {
                 event: Self::motion(target, &mut gesture, 3, now),
             });
         }
+        if let Some(mouse) = self.mice.remove(&task) {
+            cancelled.extend(
+                self.mouse_retirement(target, mouse, now)
+                    .into_iter()
+                    .map(|event| RoutedEvent { target, event }),
+            );
+        }
         let keys: Vec<_> = self
             .keys
             .keys()
@@ -461,11 +635,121 @@ mod tests {
             ..touch(0, 0)
         }
     }
+    fn mouse(action: u8, button: u32, x: f32, timestamp: u64) -> Sample {
+        Sample {
+            timestamp,
+            action,
+            code: button,
+            payload: Payload::Mouse { x, y: 3.0 },
+            ..touch(0, 0)
+        }
+    }
+    fn steps(events: &[RoutedEvent]) -> Vec<(i32, i32, i32)> {
+        events
+            .iter()
+            .map(|e| (e.event.action, e.event.action_button, e.event.button_state))
+            .collect()
+    }
+
+    #[test]
+    fn a_click_is_android_cursor_input_with_its_button() {
+        let mut engine = Engine::default();
+        engine.publish(target(), 1);
+        let hover = engine.process(mouse(0, 0, 1.0, 100)).unwrap();
+        assert_eq!(steps(&hover), [(7, 0, 0)]);
+        let e = hover[0].event;
+        assert_eq!(
+            (e.kind, e.count, e.pointers[0].x, e.pointers[0].y),
+            (KIND_MOUSE, 1, 31.0, 43.0)
+        );
+        let press = engine.process(mouse(1, 2, 2.0, 110)).unwrap();
+        assert_eq!(steps(&press), [(0, 0, 2), (11, 2, 2)]);
+        assert_eq!(
+            (
+                press[0].event.down_time,
+                press[0].event.pointers[0].pressure
+            ),
+            (110, 1.0)
+        );
+        let drag = engine.process(mouse(0, 0, 5.0, 120)).unwrap();
+        assert_eq!(steps(&drag), [(2, 0, 2)]);
+        let release = engine.process(mouse(2, 2, 5.0, 130)).unwrap();
+        assert_eq!(steps(&release), [(12, 2, 0), (1, 0, 0), (7, 0, 0)]);
+        assert!(release
+            .iter()
+            .all(|e| e.event.down_time == 110 && e.event.event_time == 130));
+        assert_eq!(
+            steps(&engine.process(mouse(3, 0, 0.0, 140)).unwrap()),
+            [(10, 0, 0)]
+        );
+        assert!(engine.reset(150).is_empty());
+    }
+
+    #[test]
+    fn chorded_buttons_move_between_press_and_release() {
+        let mut engine = Engine::default();
+        engine.publish(target(), 1);
+        engine.process(mouse(1, 1, 1.0, 100)).unwrap();
+        assert!(engine.process(mouse(1, 1, 1.0, 101)).unwrap().is_empty());
+        assert_eq!(
+            steps(&engine.process(mouse(1, 2, 1.0, 102)).unwrap()),
+            [(2, 0, 3), (11, 2, 3)]
+        );
+        let scroll = engine
+            .process(Sample {
+                payload: Payload::Scroll {
+                    x: 1.0,
+                    y: 3.0,
+                    vertical: 1.0,
+                    horizontal: 0.0,
+                },
+                ..touch(0, 0)
+            })
+            .unwrap();
+        assert_eq!(
+            (scroll[0].event.kind, scroll[0].event.button_state),
+            (KIND_SCROLL, 3)
+        );
+        assert_eq!(
+            steps(&engine.process(mouse(2, 1, 1.0, 103)).unwrap()),
+            [(12, 1, 2), (2, 0, 2)]
+        );
+        assert!(engine.process(mouse(2, 4, 1.0, 104)).unwrap().is_empty());
+        assert_eq!(
+            steps(&engine.process(mouse(2, 2, 1.0, 105)).unwrap()),
+            [(12, 2, 0), (1, 0, 0), (7, 0, 0)]
+        );
+    }
+
+    #[test]
+    fn a_held_mouse_is_cancelled_when_its_task_goes_or_the_pointer_leaves() {
+        let mut engine = Engine::default();
+        engine.publish(target(), 1);
+        engine.process(mouse(0, 0, 1.0, 100)).unwrap();
+        engine.process(mouse(1, 1, 1.0, 110)).unwrap();
+        let cancelled = engine.retire(42, 7, 200);
+        assert_eq!(steps(&cancelled), [(3, 0, 0)]);
+        assert_eq!(cancelled[0].event.flags, FLAG_CANCELED);
+        // The release of a press Android already cancelled changes nothing.
+        engine.publish(target(), 201);
+        assert!(engine.process(mouse(2, 1, 1.0, 210)).unwrap().is_empty());
+        engine.process(mouse(1, 1, 1.0, 220)).unwrap();
+        assert_eq!(
+            steps(&engine.process(mouse(3, 0, 0.0, 230)).unwrap()),
+            [(3, 0, 0)]
+        );
+        assert_eq!(
+            steps(&engine.process(mouse(0, 0, 1.0, 240)).unwrap()),
+            [(7, 0, 0)]
+        );
+        assert_eq!(steps(&engine.reset(250)), [(10, 0, 0)]);
+    }
+
     #[test]
     fn a_scroll_is_one_mouse_event_at_the_window_position() {
         let mut engine = Engine::default();
         engine.publish(target(), 1);
-        let held = engine.process(touch(7, 0)).unwrap().unwrap().event;
+        let held = engine.process(touch(7, 0)).unwrap()[0].event;
         let scroll = engine
             .process(Sample {
                 payload: Payload::Scroll {
@@ -476,8 +760,7 @@ mod tests {
                 },
                 ..touch(0, 0)
             })
-            .unwrap()
-            .unwrap()
+            .unwrap()[0]
             .event;
         assert_eq!(
             (scroll.kind, scroll.action, scroll.count),
@@ -490,7 +773,7 @@ mod tests {
         );
         assert_eq!((scroll.down_time, scroll.event_time), (100, 100));
         // A scroll holds nothing: the touch still lifts as its own gesture.
-        let lifted = engine.process(touch(7, 2)).unwrap().unwrap().event;
+        let lifted = engine.process(touch(7, 2)).unwrap()[0].event;
         assert_eq!((lifted.action, lifted.down_time), (1, held.down_time));
         assert!(engine.reset(200).is_empty());
     }
@@ -499,10 +782,10 @@ mod tests {
     fn multi_touch_indices_and_bounds_follow_the_same_live_task() {
         let mut engine = Engine::default();
         engine.publish(target(), 1);
-        let first = engine.process(touch(7, 0)).unwrap().unwrap().event;
+        let first = engine.process(touch(7, 0)).unwrap()[0].event;
         assert_eq!((first.action, first.count), (0, 1));
         assert_eq!((first.pointers[0].x, first.pointers[0].y), (32.5, 43.0));
-        let second = engine.process(touch(2, 0)).unwrap().unwrap().event;
+        let second = engine.process(touch(2, 0)).unwrap()[0].event;
         assert_eq!((second.action, second.count), (5, 2));
         assert_eq!((second.pointers[0].id, second.pointers[1].id), (2, 7));
         assert!(engine
@@ -519,16 +802,12 @@ mod tests {
                 timestamp: 90,
                 ..touch(7, 1)
             })
-            .unwrap()
-            .unwrap()
+            .unwrap()[0]
             .event;
         assert_eq!((moved.pointers[1].x, moved.event_time), (52.5, 100));
-        let up = engine.process(touch(7, 2)).unwrap().unwrap().event;
+        let up = engine.process(touch(7, 2)).unwrap()[0].event;
         assert_eq!(up.action, 6 | 1 << 8);
-        assert_eq!(
-            engine.process(touch(2, 2)).unwrap().unwrap().event.action,
-            1
-        );
+        assert_eq!(engine.process(touch(2, 2)).unwrap()[0].event.action, 1);
         assert!(engine.process(touch(2, 1)).is_err());
     }
     #[test]
@@ -548,15 +827,18 @@ mod tests {
         assert_eq!(cancelled[0].event.action, 3);
         assert_eq!(cancelled[0].event.flags & FLAG_CANCELED, FLAG_CANCELED);
         assert_eq!(cancelled[1].event.flags & 0x20, 0x20);
-        assert!(engine.process(touch(0, 0)).unwrap().is_none());
+        assert!(engine.process(touch(0, 0)).unwrap().is_empty());
         assert!(engine.retire(42, 7, 201).is_empty());
-        assert!(engine
-            .process(Sample {
-                incarnation: 8,
-                ..touch(0, 0)
-            })
-            .unwrap()
-            .is_some());
+        assert_eq!(
+            engine
+                .process(Sample {
+                    incarnation: 8,
+                    ..touch(0, 0)
+                })
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(engine.publish(Target { token: 11, ..new }, 202).len(), 1);
     }
     #[test]
@@ -572,15 +854,14 @@ mod tests {
         );
         engine.process(key(42, 0, 0)).unwrap();
         engine.process(key(54, 0, 0)).unwrap();
-        let left_up = engine.process(key(42, 1, 0)).unwrap().unwrap().event;
+        let left_up = engine.process(key(42, 1, 0)).unwrap()[0].event;
         assert_eq!(left_up.meta, 0x81);
         let other = engine
             .process(Sample {
                 task: 43,
                 ..key(30, 0, 0)
             })
-            .unwrap()
-            .unwrap()
+            .unwrap()[0]
             .event;
         assert_eq!(other.meta, 0);
         assert_eq!(engine.reset(200).len(), 2);
@@ -597,8 +878,7 @@ mod tests {
                 timestamp: 300,
                 ..key(30, 0, 2)
             })
-            .unwrap()
-            .unwrap()
+            .unwrap()[0]
             .event;
         assert_eq!(
             (
@@ -609,7 +889,7 @@ mod tests {
             ),
             (100, 300, 2, 55)
         );
-        let up = engine.process(key(30, 1, 0)).unwrap().unwrap().event;
+        let up = engine.process(key(30, 1, 0)).unwrap()[0].event;
         assert_eq!(up.event_time, 300);
     }
     #[test]
@@ -631,13 +911,16 @@ mod tests {
             })
             .unwrap();
         assert_eq!(engine.retire(42, 7, 200).len(), 1);
-        assert!(engine
-            .process(Sample {
-                task: 43,
-                ..touch(0, 1)
-            })
-            .unwrap()
-            .is_some());
+        assert_eq!(
+            engine
+                .process(Sample {
+                    task: 43,
+                    ..touch(0, 1)
+                })
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(engine
             .process(Sample {
                 display: 1,
@@ -645,7 +928,7 @@ mod tests {
                 ..touch(0, 1)
             })
             .unwrap()
-            .is_none());
+            .is_empty());
     }
 
     #[test]
@@ -666,25 +949,19 @@ mod tests {
         };
         // A second app cannot start another DeviceId(-1) stream or contribute
         // coordinates to the first app's pointer set.
-        assert!(engine.process(other(1, 0)).unwrap().is_none());
-        assert!(engine.process(other(1, 1)).unwrap().is_none());
-        let second = engine.process(touch(2, 0)).unwrap().unwrap().event;
+        assert!(engine.process(other(1, 0)).unwrap().is_empty());
+        assert!(engine.process(other(1, 1)).unwrap().is_empty());
+        let second = engine.process(touch(2, 0)).unwrap()[0].event;
         assert_eq!((second.action, second.count), (5 | 1 << 8, 2));
         let cancelled = engine.retire(42, 7, 200);
         assert_eq!(
             (cancelled[0].event.count, cancelled[0].event.flags),
             (2, FLAG_CANCELED)
         );
-        assert!(engine.process(other(1, 1)).unwrap().is_none());
-        assert!(engine.process(other(1, 2)).unwrap().is_none());
-        assert_eq!(
-            engine.process(other(1, 0)).unwrap().unwrap().event.action,
-            0
-        );
-        assert_eq!(
-            engine.process(other(1, 2)).unwrap().unwrap().event.action,
-            1
-        );
+        assert!(engine.process(other(1, 1)).unwrap().is_empty());
+        assert!(engine.process(other(1, 2)).unwrap().is_empty());
+        assert_eq!(engine.process(other(1, 0)).unwrap()[0].event.action, 0);
+        assert_eq!(engine.process(other(1, 2)).unwrap()[0].event.action, 1);
     }
 
     #[test]
@@ -706,15 +983,12 @@ mod tests {
             display: 1,
             ..touch(0, 0)
         };
-        assert_eq!(engine.process(other).unwrap().unwrap().event.action, 0);
+        assert_eq!(engine.process(other).unwrap()[0].event.action, 0);
         let cancelled = engine.reset(200);
         assert_eq!(cancelled.len(), 2);
         assert_eq!(cancelled[0].event.count, 2);
         assert_eq!(cancelled[1].event.count, 1);
         assert!(cancelled.iter().all(|e| e.event.flags == FLAG_CANCELED));
-        assert_eq!(
-            engine.process(touch(0, 0)).unwrap().unwrap().event.action,
-            0
-        );
+        assert_eq!(engine.process(touch(0, 0)).unwrap()[0].event.action, 0);
     }
 }
