@@ -52,6 +52,11 @@ pub fn prepare_build(
     projection: &mut crate::android::Projection,
 ) -> Result<()> {
     let bridge = source.join("frameworks/libs/binary_translation");
+    // ARM64 products never fetch the translator, so a fresh tree has nothing
+    // to project and no module that names these host libraries.
+    if !links && !bridge.exists() {
+        return Ok(());
+    }
     // Android 17 forbids global libnativehelper include paths. Export its
     // platform API declarations through a local header-only module instead.
     let nativehelper = source.join("libnativehelper/Android.bp");
